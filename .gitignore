@@ -96,3 +96,9 @@ prototype-output/
 .superpowers/
 .codex/
 docs/site/_site/
+
+# The chrote service user's HOME is this directory, so its per-user state
+# lands here: the server's Beads host-view cache (os.UserCacheDir) in .cache/
+# and the bd CLI's settings in .config/bd/.
+/.cache/
+/.config/
