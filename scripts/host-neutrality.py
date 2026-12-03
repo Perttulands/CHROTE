@@ -21,7 +21,7 @@ TIER1 = [
     rule(r"/home/tavern\b", "real home directory"),
     rule(r"/run/user/1000\b", "real operator uid in a socket path"),
     rule(r"/tmp/tmux-100[0-9]\b", "real uid-scoped tmux socket path"),
-    rule(r"\btail1f2f3b\b", "real tailnet name"),
+    rule(r"\btail[0-9a-f]{6}\b", "real tailnet name (tail and six hex digits)"),
     rule(r"\bnew-chrote\b", "real host name"),
     rule(r"chrote-cockpit-tmux\.service", "host-only systemd unit"),
     rule(r"\bperttu\w*", "real operator account name", ignore_case=False),
