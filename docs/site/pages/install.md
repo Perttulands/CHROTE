@@ -19,7 +19,7 @@ The installer does not use `sudo` and does not create a Unix user.
 | Linux, or WSL with systemd enabled | CHROTE runs as a `systemd --user` service |
 | tmux | CHROTE attaches to tmux sessions; it does not replace tmux |
 | `setfacl`, from your distribution's `acl` package | Send to Session uses POSIX ACLs so only the target user can read what is handed over; the installer stops without it |
-| Go 1.26.6 or newer | Builds the server |
+| Go 1.26.11 or newer | Builds the server |
 | Node.js 20.19+ or 22.12+, and npm | Builds the dashboard |
 | Python 3 | The dashboard build stamps the bundle it embeds |
 | Git and curl | Version stamping and the post-install health check |

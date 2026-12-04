@@ -120,7 +120,7 @@ inside tmux. Read [SECURITY.md](SECURITY.md) before you expose this anywhere.
 
 ## Install
 
-You need Linux or WSL with user systemd, Go 1.26.6 or newer, Node.js 20.19+ or
+You need Linux or WSL with user systemd, Go 1.26.11 or newer, Node.js 20.19+ or
 22.12+, npm, Python 3, tmux, `setfacl` (the `acl` package), curl, and Git.
 
 ```bash

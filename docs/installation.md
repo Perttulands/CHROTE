@@ -21,7 +21,7 @@ server.
 ## Requirements
 
 - Linux or WSL with user systemd available
-- Go 1.26.6+
+- Go 1.26.11+
 - Node.js 20.19+ or 22.12+
 - npm
 - Python 3, which the dashboard build uses to stamp the embedded bundle

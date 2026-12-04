@@ -16,7 +16,7 @@ operator data into a product change.
 
 ## Development prerequisites
 
-- Go 1.26.6+
+- Go 1.26.11+
 - Node.js 20.19+ or 22.12+
 - npm
 - Python 3 for the dashboard build stamp and documentation checks
