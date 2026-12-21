@@ -494,3 +494,46 @@ func TestBeadsHostNamesAStoreByItsRole(t *testing.T) {
 		t.Fatalf("names = %q and %q, want only the configured store named", stores[paths[0]].Name, stores[paths[1]].Name)
 	}
 }
+
+func TestBeadsHostRefreshesRemoteServerStoreAfterIntervalAndUpdatesRows(t *testing.T) {
+	resetBeadsTestEnv(t)
+	root := t.TempDir()
+	t.Setenv("CHROTE_ROOTS", root)
+	remoteProj := filepath.Join(root, "remote")
+	writeTestMetadata(t, remoteProj, `{"backend":"dolt","dolt_mode":"server","dolt_database":"app","dolt_server_host":"db.example.com","dolt_server_port":3307}`)
+
+	h := NewBeadsHandler()
+	h.DiscoverStoresWith(func() []string { return []string{remoteProj} })
+	now := time.Unix(1700000000, 0).UTC()
+	h.host.now = func() time.Time { return now }
+	h.stores.now = func() time.Time { return now }
+
+	var calls atomic.Int32
+	h.stores.read = func(context.Context, string) ([]map[string]interface{}, error) {
+		if calls.Add(1) == 1 {
+			return hostRecords("Remote before"), nil
+		}
+		return hostRecords("Remote after"), nil
+	}
+
+	hostRequest(t, h, nil)
+	first := awaitHostStore(t, h, remoteProj)
+	if first.Rows[0]["title"] != "Remote before" {
+		t.Fatalf("first remote store = %+v", first)
+	}
+
+	// Inside the remote refresh interval, known= skips both bd and row payloads.
+	now = now.Add(5 * time.Second)
+	within := hostRequest(t, h, url.Values{"known": {first.Generation + ":" + remoteProj}})[remoteProj]
+	if !within.Unchanged || within.Pending || calls.Load() != 1 {
+		t.Fatalf("poll within interval = %+v (calls=%d)", within, calls.Load())
+	}
+
+	// Past the interval, Host refreshes in the background and changes generation on new rows.
+	now = now.Add(remoteStoreRefreshInterval)
+	hostRequest(t, h, url.Values{"known": {first.Generation + ":" + remoteProj}})
+	after := awaitHostStore(t, h, remoteProj)
+	if after.Generation == first.Generation || after.Rows[0]["title"] != "Remote after" || calls.Load() != 2 {
+		t.Fatalf("remote refresh after interval = %+v (calls=%d)", after, calls.Load())
+	}
+}

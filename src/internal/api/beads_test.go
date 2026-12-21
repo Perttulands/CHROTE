@@ -927,3 +927,118 @@ func TestBeadsHandler_HealthUsesTheSuccessDataEnvelope(t *testing.T) {
 	}
 	assertTopLevelKeys(t, data, []string{"allowedRoots", "bdVersion", "configuredWorkspaces", "status"})
 }
+
+func writeTestMetadata(t *testing.T, projectPath, content string) {
+	t.Helper()
+	beadsPath := filepath.Join(projectPath, ".beads")
+	if err := os.MkdirAll(beadsPath, 0o700); err != nil {
+		t.Fatalf("create .beads: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(beadsPath, "metadata.json"), []byte(content), 0o600); err != nil {
+		t.Fatalf("write metadata.json: %v", err)
+	}
+}
+
+func TestBeadsHandler_CheckBeadsDirectorySupportsDoltServerModes(t *testing.T) {
+	resetBeadsTestEnv(t)
+	handler := NewBeadsHandler()
+	root := t.TempDir()
+
+	for _, tc := range []struct {
+		name     string
+		metadata string
+		wantOK   bool
+	}{
+		{"server", `{"backend":"dolt","database":"dolt","dolt_mode":"server","dolt_database":"app","dolt_server_host":"127.0.0.1","dolt_server_port":3307}`, true},
+		{"shared-server", `{"backend":"dolt","dolt_mode":"shared-server","dolt_database":"app"}`, true},
+		{"proxied-server", `{"backend":"dolt","dolt_mode":"proxied-server"}`, true},
+		{"implicit-dolt-server", `{"backend":"dolt","database":"dolt","dolt_database":"app"}`, true},
+		{"sqlite-legacy", `{"backend":"sqlite","database":"beads.db"}`, false},
+		{"empty-json-without-embeddeddolt", `{}`, false},
+		{"corrupt-json", `{broken`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			project := filepath.Join(root, tc.name)
+			writeTestMetadata(t, project, tc.metadata)
+			_, err := handler.checkBeadsDirectory(project)
+			if tc.wantOK && err != nil {
+				t.Fatalf("checkBeadsDirectory(%s) failed: %v", tc.name, err)
+			}
+			if !tc.wantOK && err == nil {
+				t.Fatalf("checkBeadsDirectory(%s) unexpectedly accepted non-modern workspace", tc.name)
+			}
+		})
+	}
+}
+
+func TestBeadsHandler_StoreManifestHashSupportsServerNomsAndRemoteFallback(t *testing.T) {
+	resetBeadsTestEnv(t)
+	root := t.TempDir()
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+
+	// Ancestor shared .dolt-data layout (multi-rig host).
+	town := filepath.Join(root, "town")
+	rig := filepath.Join(town, "rig")
+	writeTestMetadata(t, rig, `{"backend":"dolt","database":"dolt","dolt_mode":"server","dolt_database":"rigdb","dolt_server_host":"127.0.0.1","dolt_server_port":3307}`)
+	nomsDir := filepath.Join(town, ".dolt-data", "rigdb", ".dolt", "noms")
+	if err := os.MkdirAll(nomsDir, 0o700); err != nil {
+		t.Fatalf("create noms dir: %v", err)
+	}
+	manifestPath := filepath.Join(nomsDir, "manifest")
+	journalPath := filepath.Join(nomsDir, "vvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvv")
+	if err := os.WriteFile(manifestPath, []byte("m1"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(journalPath, []byte("chunk1"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	h1, err := storeManifestHash(rig)
+	if err != nil || isRemoteGeneration(h1) {
+		t.Fatalf("ancestor .dolt-data hash = %q, %v", h1, err)
+	}
+	if err := os.WriteFile(journalPath, []byte("chunk1+chunk2"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	h2, err := storeManifestHash(rig)
+	if err != nil || h2 == h1 {
+		t.Fatalf("journal write did not invalidate server hash: %q vs %q, err=%v", h1, h2, err)
+	}
+
+	// Custom dolt_data_dir and shared-server layouts.
+	customData := filepath.Join(root, "custom-dolt")
+	customNoms := filepath.Join(customData, "customdb", ".dolt", "noms")
+	if err := os.MkdirAll(customNoms, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(customNoms, "manifest"), []byte("custom"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	customProj := filepath.Join(root, "custom")
+	writeTestMetadata(t, customProj, fmt.Sprintf(`{"backend":"dolt","dolt_mode":"server","dolt_database":"customdb","dolt_data_dir":%q}`, customData))
+	if h, err := storeManifestHash(customProj); err != nil || isRemoteGeneration(h) {
+		t.Fatalf("custom dolt_data_dir hash = %q, %v", h, err)
+	}
+
+	sharedNoms := filepath.Join(home, ".beads", "shared-server", "dolt", "shareddb", ".dolt", "noms")
+	if err := os.MkdirAll(sharedNoms, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sharedNoms, "manifest"), []byte("shared"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	sharedProj := filepath.Join(root, "shared")
+	writeTestMetadata(t, sharedProj, `{"backend":"dolt","dolt_mode":"shared-server","dolt_database":"shareddb"}`)
+	if h, err := storeManifestHash(sharedProj); err != nil || isRemoteGeneration(h) {
+		t.Fatalf("shared-server hash = %q, %v", h, err)
+	}
+
+	// Remote Dolt host with no local Noms files falls back cleanly without error.
+	remoteProj := filepath.Join(root, "remote")
+	writeTestMetadata(t, remoteProj, `{"backend":"dolt","dolt_mode":"server","dolt_database":"../../etc","dolt_server_host":"db.example.com","dolt_server_port":3307}`)
+	remoteHash, err := storeManifestHash(remoteProj)
+	if err != nil || !isRemoteGeneration(remoteHash) {
+		t.Fatalf("remote hash = %q, %v; want remote-* fallback", remoteHash, err)
+	}
+}

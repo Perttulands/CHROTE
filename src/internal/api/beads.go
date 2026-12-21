@@ -77,6 +77,57 @@ func (h *BeadsHandler) getBdVersion(ctx context.Context) (string, error) {
 	return strings.TrimSpace(string(output)), nil
 }
 
+type beadsMetadata struct {
+	Backend        string `json:"backend"`
+	Database       string `json:"database"`
+	DoltMode       string `json:"dolt_mode"`
+	DoltDatabase   string `json:"dolt_database"`
+	DoltDataDir    string `json:"dolt_data_dir"`
+	DoltServerHost string `json:"dolt_server_host"`
+	DoltServerPort int    `json:"dolt_server_port"`
+}
+
+func (m beadsMetadata) isServerDolt() bool {
+	mode := strings.ToLower(strings.TrimSpace(m.DoltMode))
+	switch mode {
+	case "server", "shared-server", "proxied-server":
+		return true
+	case "embedded":
+		return false
+	}
+	backend := strings.ToLower(strings.TrimSpace(m.Backend))
+	database := strings.ToLower(strings.TrimSpace(m.Database))
+	if backend != "dolt" || database == "embeddeddolt" {
+		return false
+	}
+	return database == "dolt" || m.DoltDatabase != "" || m.DoltDataDir != "" || m.DoltServerHost != "" || m.DoltServerPort > 0
+}
+
+func readBeadsMetadata(metadataPath string) ([]byte, beadsMetadata, bool, error) {
+	raw, err := os.ReadFile(metadataPath)
+	if err != nil {
+		return nil, beadsMetadata{}, false, err
+	}
+	var meta beadsMetadata
+	if err := json.Unmarshal(raw, &meta); err != nil {
+		return raw, beadsMetadata{}, false, nil
+	}
+	return raw, meta, true, nil
+}
+
+func validDoltDatabaseName(name string) bool {
+	return name != "" && name != "." && name != ".." && !strings.ContainsAny(name, "/\\")
+}
+
+func isLocalDoltHost(host string) bool {
+	switch strings.ToLower(strings.TrimSpace(host)) {
+	case "", "127.0.0.1", "localhost", "::1", "[::1]":
+		return true
+	default:
+		return false
+	}
+}
+
 // checkBeadsDirectory verifies the project carries a readable modern bd workspace
 func (h *BeadsHandler) checkBeadsDirectory(projectPath string) (string, error) {
 	beadsPath := filepath.Join(projectPath, ".beads")
@@ -103,10 +154,23 @@ func (h *BeadsHandler) checkBeadsDirectory(projectPath string) (string, error) {
 	if errors.Is(doltErr, fs.ErrPermission) {
 		return "", beadsPermissionError(doltPath, doltErr)
 	}
-	if metaErr != nil || !metaInfo.Mode().IsRegular() || doltErr != nil || !doltInfo.IsDir() {
+	if metaErr != nil || !metaInfo.Mode().IsRegular() {
 		return "", fmt.Errorf("%s exists but is not a modern bd workspace. Run 'bd init' in %s", beadsPath, projectPath)
 	}
-	return beadsPath, nil
+	if doltErr == nil && doltInfo.IsDir() {
+		return beadsPath, nil
+	}
+	_, meta, validJSON, readErr := readBeadsMetadata(metadataPath)
+	if errors.Is(readErr, fs.ErrPermission) {
+		return "", beadsPermissionError(metadataPath, readErr)
+	}
+	if readErr == nil && validJSON && meta.isServerDolt() {
+		if _, permErr := findLocalDoltNoms(projectPath, beadsPath, meta); errors.Is(permErr, fs.ErrPermission) {
+			return "", beadsPermissionError(beadsPath, permErr)
+		}
+		return beadsPath, nil
+	}
+	return "", fmt.Errorf("%s exists but is not a modern bd workspace. Run 'bd init' in %s", beadsPath, projectPath)
 }
 
 func beadsPermissionError(beadsPath string, cause error) error {
@@ -703,6 +767,35 @@ func (h *BeadsHandler) projectPrefix(ctx context.Context, projectPath string) (s
 // itself and needs no timer or sweep.
 func storeManifestHash(projectPath string) (string, error) {
 	doltRoot := filepath.Join(projectPath, ".beads", "embeddeddolt")
+	info, err := os.Stat(doltRoot)
+	if errors.Is(err, fs.ErrPermission) {
+		return "", fmt.Errorf("cannot access Dolt directory %s: %w", doltRoot, err)
+	}
+	if err == nil && info.IsDir() {
+		return hashEmbeddedDoltManifest(doltRoot)
+	}
+
+	beadsPath := filepath.Join(projectPath, ".beads")
+	metadataPath := filepath.Join(beadsPath, "metadata.json")
+	rawMeta, meta, validJSON, metaErr := readBeadsMetadata(metadataPath)
+	if errors.Is(metaErr, fs.ErrPermission) {
+		return "", fmt.Errorf("cannot read Dolt metadata %s: %w", metadataPath, metaErr)
+	}
+	if metaErr != nil || !validJSON || !meta.isServerDolt() {
+		return "", fmt.Errorf("read Dolt databases in %s: %w", doltRoot, err)
+	}
+
+	nomsDir, nomsErr := findLocalDoltNoms(projectPath, beadsPath, meta)
+	if nomsErr != nil {
+		return "", nomsErr
+	}
+	if nomsDir != "" {
+		return hashNomsDirectory(nomsDir)
+	}
+	return remoteServerFingerprint(beadsPath, rawMeta)
+}
+
+func hashEmbeddedDoltManifest(doltRoot string) (string, error) {
 	databases, err := os.ReadDir(doltRoot)
 	if err != nil {
 		return "", fmt.Errorf("read Dolt databases in %s: %w", doltRoot, err)
@@ -726,6 +819,164 @@ func storeManifestHash(projectPath string) (string, error) {
 		}
 	}
 	return "", fmt.Errorf("no Dolt manifest found in %s", doltRoot)
+}
+
+func findLocalDoltNoms(projectPath, beadsPath string, meta beadsMetadata) (string, error) {
+	var candidates []string
+	dbName := strings.TrimSpace(meta.DoltDatabase)
+	safeDB := validDoltDatabaseName(dbName)
+
+	addDataRoot := func(root string, allowAnySubdir bool) error {
+		if root == "" {
+			return nil
+		}
+		if !filepath.IsAbs(root) {
+			root = filepath.Join(beadsPath, root)
+		}
+		rootInfo, err := os.Stat(root)
+		if errors.Is(err, fs.ErrPermission) {
+			return fmt.Errorf("cannot access Dolt data directory %s: %w", root, err)
+		}
+		if err != nil || !rootInfo.IsDir() {
+			return nil
+		}
+		if safeDB {
+			candidates = append(candidates, filepath.Join(root, dbName, ".dolt", "noms"))
+		}
+		candidates = append(candidates, filepath.Join(root, ".dolt", "noms"))
+		if allowAnySubdir && dbName == "" {
+			entries, readErr := os.ReadDir(root)
+			if errors.Is(readErr, fs.ErrPermission) {
+				return fmt.Errorf("cannot read Dolt data directory %s: %w", root, readErr)
+			}
+			if readErr == nil {
+				for _, entry := range entries {
+					if entry.IsDir() && !strings.HasPrefix(entry.Name(), ".") {
+						candidates = append(candidates, filepath.Join(root, entry.Name(), ".dolt", "noms"))
+					}
+				}
+			}
+		}
+		return nil
+	}
+
+	if err := addDataRoot(strings.TrimSpace(meta.DoltDataDir), true); err != nil {
+		return "", err
+	}
+	if err := addDataRoot(filepath.Join(beadsPath, "dolt"), true); err != nil {
+		return "", err
+	}
+
+	if isLocalDoltHost(meta.DoltServerHost) && safeDB {
+		resolved := projectPath
+		if sym, err := filepath.EvalSymlinks(projectPath); err == nil {
+			resolved = sym
+		} else if abs, err := filepath.Abs(projectPath); err == nil {
+			resolved = abs
+		}
+		for dir := resolved; ; {
+			candidates = append(candidates, filepath.Join(dir, ".dolt-data", dbName, ".dolt", "noms"))
+			parent := filepath.Dir(dir)
+			if parent == dir {
+				break
+			}
+			dir = parent
+		}
+		if home, err := os.UserHomeDir(); err == nil && home != "" {
+			candidates = append(candidates,
+				filepath.Join(home, ".beads", "shared-server", "dolt", dbName, ".dolt", "noms"),
+				filepath.Join(home, ".beads", "shared-server", dbName, ".dolt", "noms"),
+			)
+		}
+	}
+
+	for _, nomsDir := range candidates {
+		ok, err := nomsDirectoryHasState(nomsDir)
+		if err != nil {
+			return "", err
+		}
+		if ok {
+			return nomsDir, nil
+		}
+	}
+	return "", nil
+}
+
+func nomsDirectoryHasState(nomsDir string) (bool, error) {
+	info, err := os.Stat(nomsDir)
+	if errors.Is(err, fs.ErrPermission) {
+		return false, fmt.Errorf("cannot access Dolt store %s: %w", nomsDir, err)
+	}
+	if err != nil || !info.IsDir() {
+		return false, nil
+	}
+	for _, name := range []string{"manifest", "journal.idx", "vvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvv"} {
+		fileInfo, statErr := os.Stat(filepath.Join(nomsDir, name))
+		if errors.Is(statErr, fs.ErrPermission) {
+			return false, fmt.Errorf("cannot read Dolt store file %s: %w", filepath.Join(nomsDir, name), statErr)
+		}
+		if statErr == nil && fileInfo.Mode().IsRegular() {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func hashNomsDirectory(nomsDir string) (string, error) {
+	digest := sha256.New()
+	_, _ = digest.Write([]byte("server-noms\x00"))
+	found := false
+
+	manifestPath := filepath.Join(nomsDir, "manifest")
+	manifestInfo, manifestErr := os.Stat(manifestPath)
+	if errors.Is(manifestErr, fs.ErrPermission) {
+		return "", fmt.Errorf("cannot read Dolt manifest %s: %w", manifestPath, manifestErr)
+	}
+	if manifestErr == nil && manifestInfo.Mode().IsRegular() {
+		content, readErr := os.ReadFile(manifestPath)
+		if readErr != nil {
+			return "", fmt.Errorf("read Dolt manifest %s: %w", manifestPath, readErr)
+		}
+		found = true
+		fmt.Fprintf(digest, "manifest:%d:", len(content))
+		_, _ = digest.Write(content)
+		_, _ = digest.Write([]byte{0})
+	}
+
+	for _, journalName := range []string{"journal.idx", "vvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvv"} {
+		journalPath := filepath.Join(nomsDir, journalName)
+		info, statErr := os.Stat(journalPath)
+		if errors.Is(statErr, fs.ErrPermission) {
+			return "", fmt.Errorf("cannot read Dolt journal %s: %w", journalPath, statErr)
+		}
+		if statErr == nil && info.Mode().IsRegular() {
+			found = true
+			fmt.Fprintf(digest, "%s:%d:%d\x00", journalName, info.Size(), info.ModTime().UnixNano())
+		}
+	}
+	if !found {
+		return "", fmt.Errorf("no Dolt manifest found in %s", nomsDir)
+	}
+	return hex.EncodeToString(digest.Sum(nil)), nil
+}
+
+func remoteServerFingerprint(beadsPath string, metaRaw []byte) (string, error) {
+	digest := sha256.New()
+	_, _ = digest.Write([]byte("remote-server\x00"))
+	fmt.Fprintf(digest, "meta:%d:", len(metaRaw))
+	_, _ = digest.Write(metaRaw)
+	portPath := filepath.Join(beadsPath, "dolt-server.port")
+	if portInfo, err := os.Stat(portPath); err == nil && portInfo.Mode().IsRegular() {
+		portRaw, readErr := os.ReadFile(portPath)
+		if readErr != nil {
+			return "", fmt.Errorf("cannot read Dolt port file %s: %w", portPath, readErr)
+		}
+		fmt.Fprintf(digest, "\x00port:%d:", len(portRaw))
+		_, _ = digest.Write(portRaw)
+	} else if errors.Is(err, fs.ErrPermission) {
+		return "", fmt.Errorf("cannot read Dolt port file %s: %w", portPath, err)
+	}
+	return "remote-" + hex.EncodeToString(digest.Sum(nil)), nil
 }
 
 func deferredUntil(raw map[string]interface{}) string {

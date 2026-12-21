@@ -235,10 +235,11 @@ func (h *BeadsHandler) admitOptionalBd(ctx context.Context) (func(), error) {
 }
 
 type storeReadDemand struct {
-	foreground bool
-	force      bool
-	waitFresh  bool
-	waitCold   bool
+	foreground   bool
+	force        bool
+	waitFresh    bool
+	waitCold     bool
+	refreshAfter time.Duration
 }
 
 // get never waits with the reader mutex held. Warm HTTP projections use their
@@ -277,7 +278,8 @@ func (s *beadsStoreReader) get(ctx context.Context, path string, demand storeRea
 		// A successful cheap check never clears an authoritative read error.
 		entry.err = checkErr
 	}
-	need := entry.snapshot == nil || entry.snapshot.generation != hash || checkErr != nil || entry.err != nil || demand.force
+	staleByAge := demand.refreshAfter > 0 && entry.snapshot != nil && !now.Before(entry.snapshot.readAt.Add(demand.refreshAfter))
+	need := entry.snapshot == nil || entry.snapshot.generation != hash || checkErr != nil || entry.err != nil || demand.force || staleByAge
 	if entry.job == nil && need && (demand.force || !now.Before(entry.retryAt)) {
 		jobCtx, cancel := context.WithTimeout(context.Background(), s.timeout())
 		job := &beadsStoreJob{key: key, path: entry.path, foreground: demand.foreground,

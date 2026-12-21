@@ -61,6 +61,10 @@ const hostViewFileVersion = 1
 // Responses above this size are compressed for clients that accept it.
 const hostGzipThreshold = 32 << 10
 
+// Remote Dolt servers have no local Noms files to fingerprint without invoking
+// bd, so their host projections refresh on a bounded background cadence.
+const remoteStoreRefreshInterval = 15 * time.Second
+
 // hostBeadRow is one Bead as the table, the strip and the work graph draw it.
 // Times are Unix seconds, so the browser buckets thousands of rows without
 // parsing a date. Size counts the characters of the Bead's own text.
@@ -287,28 +291,51 @@ func (x *beadsHostIndex) store(ctx context.Context, path string) (*hostStoreView
 	view := x.views[path]
 	x.used[path] = x.now()
 	x.mu.Unlock()
-	if fingerprintErr == nil && view != nil && view.generation == generation {
-		// The tab is live demand for every store: keep the reader's snapshot,
-		// which the card reads, from idling out while the projection is current.
-		reader.touch(path)
+	if fingerprintErr == nil && viewMatchesGeneration(view, generation) {
+		if !isRemoteGeneration(generation) || x.now().Sub(view.readAt) < remoteStoreRefreshInterval {
+			// The tab is live demand for every store: keep the reader's snapshot,
+			// which the card reads, from idling out while the projection is current.
+			reader.touch(path)
+			return view, result
+		}
+		snapshot, state, _ := reader.get(ctx, path, storeReadDemand{refreshAfter: remoteStoreRefreshInterval})
+		if snapshot != nil && (!viewMatchesGeneration(view, snapshot.generation) || snapshot.readAt.After(view.readAt)) {
+			view = x.publish(path, snapshot)
+		}
+		result.Pending = state.Pending
+		result.Error = state.Error
 		return view, result
 	}
 	// A manifest that cannot be fingerprinted fails the read too, so the
 	// reader's backoff, not this poll, decides when bd runs for it again.
 	snapshot, state, _ := reader.get(ctx, path, storeReadDemand{})
-	if snapshot != nil && (view == nil || view.generation != snapshot.generation) {
+	if snapshot != nil && (view == nil || !viewMatchesGeneration(view, snapshot.generation) || snapshot.readAt.After(view.readAt)) {
 		view = x.publish(path, snapshot)
 	}
 	result.Pending = state.Pending
 	result.Error = state.Error
-	result.Stale = view != nil && (fingerprintErr != nil || view.generation != generation)
+	result.Stale = view != nil && (fingerprintErr != nil || !viewMatchesGeneration(view, generation))
 	return view, result
+}
+
+func isRemoteGeneration(generation string) bool {
+	return strings.HasPrefix(generation, "remote-")
+}
+
+func viewMatchesGeneration(view *hostStoreView, generation string) bool {
+	if view == nil {
+		return false
+	}
+	if view.generation == generation {
+		return true
+	}
+	return isRemoteGeneration(generation) && strings.HasPrefix(view.generation, generation+"-")
 }
 
 // publish builds a store's view once per snapshot generation.
 func (x *beadsHostIndex) publish(path string, snapshot *beadsStoreSnapshot) *hostStoreView {
 	x.mu.Lock()
-	if current := x.views[path]; current != nil && current.generation == snapshot.generation {
+	if current := x.views[path]; current != nil && viewMatchesGeneration(current, snapshot.generation) && !snapshot.readAt.After(current.readAt) {
 		x.mu.Unlock()
 		return current
 	}
@@ -410,6 +437,10 @@ func buildHostStoreView(snapshot *beadsStoreSnapshot) *hostStoreView {
 		encoded = []byte("[]")
 	}
 	view.rows = encoded
+	if isRemoteGeneration(snapshot.generation) {
+		sum := sha256.Sum256(encoded)
+		view.generation = snapshot.generation + "-" + hex.EncodeToString(sum[:8])
+	}
 	return view
 }
 
